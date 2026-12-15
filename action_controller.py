@@ -1,5 +1,6 @@
 import platform
 import ctypes
+import time
 import pyautogui
 
 pyautogui.FAILSAFE = True
@@ -20,15 +21,17 @@ def _enable_dpi_awareness():
 
 class ActionController:
     """
-    ASPECT-RATIO-SYNCHRONIZED SPATIAL CONTROLLER:
-    - POINT: 1:1 aspect-matched air-mouse cursor
-    - PINCH (<0.30s): Click-locked Left Click on release (zero pinch-pull drift)
-    - PINCH (>=0.30s): Smooth Click-and-Drag
-    - PEACE: Velocity-damped two-finger trackpad scroll
-    - OPEN_PALM: Clutch disengage (freezes cursor in place)
+    AIRDESK SPATIAL CONTROLLER:
+    - POINT: 1€-filtered aspect-ratio-synchronized air-mouse cursor
+    - PINCH (<0.25s): Click-locked Left Click (zero pinch-pull drift)
+    - PINCH (>0.25s): Smooth Click-and-Drag
+    - PEACE (moving Y): Two-finger trackpad scroll
+    - PEACE (held still 0.65s): Right Click
+    - OPEN_PALM: Clutch pause (freezes cursor in place)
     """
 
-    DRAG_ACTIVATION_DELAY = 0.30
+    DRAG_ACTIVATION_DELAY = 0.25
+    RIGHT_CLICK_HOLD = 0.65
 
     def __init__(self, cam_width=640, cam_height=480, base_padding=0.16, scroll_sensitivity=1600):
         _enable_dpi_awareness()
@@ -43,10 +46,15 @@ class ActionController:
         self.locked_pos = None
         self.prev_scroll_y = None
 
+        # Right-click dwell state on stationary PEACE gesture
+        self.peace_start_time = None
+        self.peace_anchor_y = None
+        self.right_clicked_this_hold = False
+
         print(
-            f"[DISPLAY] Screen: {self.screen_w}x{self.screen_h} | "
+            f"[AIRDESK] Screen: {self.screen_w}x{self.screen_h} | "
             f"Cam: {self.cam_w}x{self.cam_h} | "
-            f"Active Box Margins: X={self.margin_x:.2f}, Y={self.margin_y:.2f}"
+            f"Margins: X={self.margin_x:.2f}, Y={self.margin_y:.2f}"
         )
 
     def _compute_aspect_margins(self, base_padding):
@@ -78,72 +86,87 @@ class ActionController:
         sy = int(round(ry * (self.screen_h - 1)))
         return sx, sy
 
+    def _reset_peace_state(self):
+        self.prev_scroll_y = None
+        self.peace_start_time = None
+        self.peace_anchor_y = None
+        self.right_clicked_this_hold = False
+
     def release_all(self):
-        """Safety cleanup when pausing or exiting."""
+        """Safety cleanup when locking or exiting."""
         if self.is_dragging:
-            pyautogui.mouseUp(button="left")
+            pyautogui.mouseUp()
             self.is_dragging = False
         self.locked_pos = None
-        self.prev_scroll_y = None
+        self._reset_peace_state()
 
     def execute(self, event):
+        now = time.time()
         pose = event["pose"]
         pinch_state = event["pinch_state"]
         pinch_duration = event["pinch_duration"]
         px, py = event["pointer"]
 
-        # 1. PINCH LIFECYCLE -> Crisp Click on quick tap; Drag on sustained hold
+        # 1. PINCH -> Click-Locked Left Click & Delayed Drag
         if pinch_state == "PINCH_START":
             self.locked_pos = pyautogui.position()
-            self.is_dragging = False
-            self.prev_scroll_y = None
-            return None
+            pyautogui.mouseDown()
+            self.is_dragging = True
+            self._reset_peace_state()
+            return "LEFT CLICK"
 
-        elif pinch_state == "PINCH_HOLD":
+        elif pinch_state == "PINCH_HOLD" and self.is_dragging:
             if pinch_duration >= self.DRAG_ACTIVATION_DELAY:
-                if not self.is_dragging:
-                    if self.locked_pos:
-                        pyautogui.moveTo(self.locked_pos[0], self.locked_pos[1])
-                    pyautogui.mouseDown(button="left")
-                    self.is_dragging = True
-                    return "DRAG START"
                 sx, sy = self._map_to_screen(px, py)
                 pyautogui.moveTo(sx, sy)
                 return "DRAGGING"
             return None
 
-        elif pinch_state == "PINCH_END":
-            if self.is_dragging:
-                pyautogui.mouseUp(button="left")
-                self.is_dragging = False
-                self.locked_pos = None
-                return "DROP"
-            elif self.locked_pos is not None:
-                pyautogui.click(self.locked_pos[0], self.locked_pos[1], button="left")
-                self.locked_pos = None
-                return "CLICK"
+        elif pinch_state == "PINCH_END" and self.is_dragging:
+            pyautogui.mouseUp()
+            self.is_dragging = False
+            self.locked_pos = None
             return None
 
         if self.is_dragging and pose != "PINCH":
             self.release_all()
 
-        # 2. POINT -> 1:1 Aspect-Matched Air-Mouse
+        # 2. POINT -> Move Cursor
         if pose == "POINT":
-            self.prev_scroll_y = None
+            self._reset_peace_state()
             sx, sy = self._map_to_screen(px, py)
             pyautogui.moveTo(sx, sy)
             return None
 
-        # 3. PEACE -> Smooth Trackpad Scroll
+        # 3. PEACE -> Two-Finger Scroll OR Stationary Right-Click
         elif pose == "PEACE":
-            if self.prev_scroll_y is not None:
-                dy = py - self.prev_scroll_y
-                if abs(dy) > 0.003:
-                    pyautogui.scroll(int(-dy * self.scroll_sensitivity))
-            self.prev_scroll_y = py
+            if self.peace_start_time is None:
+                self.peace_start_time = now
+                self.peace_anchor_y = py
+                self.prev_scroll_y = py
+                return None
+
+            dy = py - self.prev_scroll_y
+            total_travel = abs(py - self.peace_anchor_y)
+
+            if abs(dy) > 0.003:
+                pyautogui.scroll(int(-dy * self.scroll_sensitivity))
+                self.prev_scroll_y = py
+                return None
+
+            # If held steady without scrolling for 0.65s -> Right Click
+            if (
+                not self.right_clicked_this_hold
+                and total_travel < 0.015
+                and (now - self.peace_start_time) >= self.RIGHT_CLICK_HOLD
+            ):
+                pyautogui.rightClick()
+                self.right_clicked_this_hold = True
+                return "RIGHT CLICK"
+
             return None
 
-        # 4. OPEN_PALM / NEUTRAL -> Clutch Disengage
+        # 4. OPEN_PALM / NEUTRAL -> Pause Cursor (Clutch Disengage)
         else:
-            self.prev_scroll_y = None
+            self._reset_peace_state()
             return None
