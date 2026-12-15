@@ -1,132 +1,185 @@
 import math
 import time
 from collections import deque, Counter
+import numpy as np
+
+
+class OneEuroFilter:
+    """
+    Adaptive velocity-based filter (Casiez et al.):
+    - Dead-steady sub-pixel lock when hand is still (aiming/clicking)
+    - Zero-lag responsiveness when hand moves quickly across screen
+    """
+
+    def __init__(self, min_cutoff=1.1, beta=0.045, d_cutoff=1.0):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self.x_prev = None
+        self.dx_prev = None
+        self.t_prev = None
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def filter(self, x, t):
+        if self.t_prev is None:
+            self.x_prev = x.copy()
+            self.dx_prev = np.zeros_like(x)
+            self.t_prev = t
+            return x.copy()
+
+        dt = max(t - self.t_prev, 1e-5)
+        self.t_prev = t
+
+        dx = (x - self.x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev
+
+        speed = np.linalg.norm(dx_hat)
+        cutoff = self.min_cutoff + self.beta * speed
+        a = self._alpha(cutoff, dt)
+
+        x_hat = a * x + (1.0 - a) * self.x_prev
+        self.x_prev = x_hat
+        self.dx_prev = dx_hat
+        return x_hat
 
 
 class GestureEngine:
     """
-    REUSABLE BACKEND ENGINE:
-    Converts raw MediaPipe landmarks into stabilized static poses,
-    dynamic motion triggers (swipes), and continuous analog metrics.
+    PRECISION BACKEND v4.0:
+    - 1€ Adaptive Landmark Filtering
+    - True 3D Vector Joint-Angle finger curl detection (orientation-independent)
+    - Schmitt-Trigger Hysteresis for rock-solid pinch stability
     """
 
-    FINGER_TIPS = [8, 12, 16, 20]
-    FINGER_PIPS = [6, 10, 14, 18]
+    FINGER_JOINTS = [
+        (5, 6, 8),
+        (9, 10, 12),
+        (13, 14, 16),
+        (17, 18, 20),
+    ]
 
-    def __init__(
-        self,
-        pinch_threshold=0.22,
-        history_length=12,
-        swipe_threshold=0.18,
-        swipe_cooldown=0.65,
-        debounce_frames=4,
-    ):
-        self.pinch_threshold = pinch_threshold
-        self.swipe_threshold = swipe_threshold  # Minimum normalized screen distance
-        self.swipe_cooldown = swipe_cooldown    # Seconds between swipe triggers
-        self.debounce_frames = debounce_frames  # Frames required to confirm a pose
+    def __init__(self, pinch_enter=0.21, pinch_exit=0.28, debounce_frames=4):
+        self.pinch_enter = pinch_enter
+        self.pinch_exit = pinch_exit
+        self.debounce_frames = debounce_frames
 
-        # Per-hand temporal buffers (keyed by handedness: "Left" or "Right")
-        self.wrist_history = {
-            "Left": deque(maxlen=history_length),
-            "Right": deque(maxlen=history_length),
-        }
-        self.pose_history = {
-            "Left": deque(maxlen=debounce_frames),
-            "Right": deque(maxlen=debounce_frames),
-        }
-        self.last_swipe_time = {"Left": 0.0, "Right": 0.0}
+        self.filters = {}
+        self.pose_history = {}
+        self.is_pinched = {}
+        self.pinch_start_time = {}
 
     @staticmethod
-    def _distance(p1, p2):
-        return math.hypot(p2.x - p1.x, p2.y - p1.y)
+    def _joint_angle(a, b, c):
+        """Returns interior angle (in degrees) at joint B formed by segments BA and BC."""
+        ba = a - b
+        bc = c - b
+        norm_product = np.linalg.norm(ba) * np.linalg.norm(bc)
+        if norm_product < 1e-6:
+            return 180.0
+        cosine = np.clip(np.dot(ba, bc) / norm_product, -1.0, 1.0)
+        return math.degrees(math.acos(cosine))
 
-    def _detect_raw_pose(self, landmarks):
-        """Evaluates single-frame geometry (scale-invariant)."""
-        wrist = landmarks[0]
-        thumb_tip = landmarks[4]
-        index_tip = landmarks[8]
-        middle_mcp = landmarks[9]
+    def _classify_geometry(self, pts, handedness):
+        wrist = pts[0]
+        thumb_tip = pts[4]
+        index_tip = pts[8]
+        middle_mcp = pts[9]
 
-        palm_size = self._distance(wrist, middle_mcp)
-        if palm_size == 0:
+        palm_size = np.linalg.norm(wrist[:2] - middle_mcp[:2])
+        if palm_size < 1e-5:
             return "UNKNOWN", 1.0
 
-        pinch_ratio = self._distance(thumb_tip, index_tip) / palm_size
-        if pinch_ratio < self.pinch_threshold:
+        # 1. Scale-Invariant Pinch Ratio with Hysteresis
+        pinch_ratio = np.linalg.norm(thumb_tip[:2] - index_tip[:2]) / palm_size
+        currently_pinched = self.is_pinched.get(handedness, False)
+
+        if not currently_pinched and pinch_ratio < self.pinch_enter:
+            self.is_pinched[handedness] = True
             return "PINCH", pinch_ratio
+        elif currently_pinched and pinch_ratio < self.pinch_exit:
+            return "PINCH", pinch_ratio
+        else:
+            self.is_pinched[handedness] = False
 
-        fingers_up = [
-            landmarks[tip].y < landmarks[pip].y
-            for tip, pip in zip(self.FINGER_TIPS, self.FINGER_PIPS)
+        # 2. Vector Joint Angles: straight finger ~160-180 deg; curled finger <105 deg
+        angles = [
+            self._joint_angle(pts[mcp], pts[pip], pts[tip])
+            for mcp, pip, tip in self.FINGER_JOINTS
         ]
-        count = sum(fingers_up)
+        extended = [ang > 142.0 for ang in angles]
+        curled = [ang < 105.0 for ang in angles]
 
-        if count == 4:
+        if all(extended):
             return "OPEN_PALM", pinch_ratio
-        elif count == 0:
+        elif all(curled):
             return "FIST", pinch_ratio
-        elif fingers_up == [True, True, False, False]:
+        elif extended == [True, True, False, False]:
             return "PEACE", pinch_ratio
-        elif fingers_up == [True, False, False, False]:
+        elif extended == [True, False, False, False]:
             return "POINT", pinch_ratio
 
         return "NEUTRAL", pinch_ratio
 
-    def _detect_swipe(self, handedness, wrist_x, now):
-        """Tracks horizontal velocity across recent frames to trigger Left/Right swipes."""
-        history = self.wrist_history[handedness]
-        history.append((now, wrist_x))
-
-        if len(history) < history.maxlen:
-            return None
-
-        if (now - self.last_swipe_time[handedness]) < self.swipe_cooldown:
-            return None
-
-        oldest_time, oldest_x = history[0]
-        dt = now - oldest_time
-        dx = wrist_x - oldest_x
-
-        # Require fast, deliberate horizontal travel within 0.45 seconds
-        if dt > 0 and dt < 0.45 and abs(dx) > self.swipe_threshold:
-            self.last_swipe_time[handedness] = now
-            history.clear()  # Reset buffer so one swipe doesn't fire twice
-            return "SWIPE_RIGHT" if dx > 0 else "SWIPE_LEFT"
-
-        return None
-
     def process(self, landmarks, handedness="Right", now=None):
-        """
-        Main entry point per hand. Returns a clean event dictionary ready for
-        any downstream action controller (pyautogui, media control, slides, etc.).
-        """
         if now is None:
             now = time.time()
 
-        # Ensure buffers exist if an unexpected label appears
-        if handedness not in self.wrist_history:
-            self.wrist_history[handedness] = deque(maxlen=12)
-            self.pose_history[handedness] = deque(maxlen=self.debounce_frames)
-            self.last_swipe_time[handedness] = 0.0
+        raw_pts = np.array([[lm.x, lm.y, lm.z] for lm in landmarks], dtype=np.float32)
 
-        # 1. Raw pose + Temporal Debouncing (eliminates 1-frame flicker)
-        raw_pose, pinch_ratio = self._detect_raw_pose(landmarks)
+        if handedness not in self.filters:
+            self.filters[handedness] = OneEuroFilter(min_cutoff=1.1, beta=0.045)
+            self.pose_history[handedness] = deque(maxlen=self.debounce_frames)
+            self.is_pinched[handedness] = False
+            self.pinch_start_time[handedness] = None
+
+        # 1. Adaptive 1€ smoothing on all 21 landmarks
+        smooth_pts = self.filters[handedness].filter(raw_pts, now)
+
+        # 2. Pose classification + instant pinch release (zero-lag drop)
+        raw_pose, pinch_ratio = self._classify_geometry(smooth_pts, handedness)
         pose_buf = self.pose_history[handedness]
         pose_buf.append(raw_pose)
-        stable_pose = Counter(pose_buf).most_common(1)[0][0]
 
-        # 2. Dynamic Motion (only trigger swipes when hand isn't in a closed fist)
-        wrist = landmarks[0]
-        index_tip = landmarks[8]
-        dynamic_motion = None
-        if stable_pose != "FIST":
-            dynamic_motion = self._detect_swipe(handedness, wrist.x, now)
+        if self.pinch_start_time[handedness] is not None and raw_pose != "PINCH":
+            # Exit pinch immediately on release so dragged items don't jump
+            pose_buf.clear()
+            pose_buf.append(raw_pose)
+            stable_pose = raw_pose
+        else:
+            stable_pose = Counter(pose_buf).most_common(1)[0][0]
+        # 3. Pinch Lifecycle & Hold Duration
+        prev_pinch = self.pinch_start_time[handedness] is not None
+        now_pinch = stable_pose == "PINCH"
+
+        if now_pinch and not prev_pinch:
+            pinch_state = "PINCH_START"
+            self.pinch_start_time[handedness] = now
+            pinch_duration = 0.0
+        elif now_pinch and prev_pinch:
+            pinch_state = "PINCH_HOLD"
+            pinch_duration = now - self.pinch_start_time[handedness]
+        elif not now_pinch and prev_pinch:
+            pinch_state = "PINCH_END"
+            pinch_duration = 0.0
+            self.pinch_start_time[handedness] = None
+        else:
+            pinch_state = None
+            pinch_duration = 0.0
+
+        # Use 1€-smoothed Index Fingertip (8) for true 1:1 pointing accuracy
+        index_tip = smooth_pts[8]
 
         return {
             "hand": handedness,
-            "pose": stable_pose,               # Stabilized static pose
-            "motion": dynamic_motion,          # Event trigger: "SWIPE_LEFT", "SWIPE_RIGHT", or None
-            "pointer": (index_tip.x, index_tip.y),  # Normalized (0..1) cursor coords
-            "pinch_ratio": round(pinch_ratio, 3),   # Analog distance for sliders/volume
+            "pose": stable_pose,
+            "pinch_state": pinch_state,
+            "pinch_duration": pinch_duration,
+            "pinch_ratio": round(float(pinch_ratio), 3),
+            "pointer": (float(index_tip[0]), float(index_tip[1])),
+            "smooth_landmarks": smooth_pts,
         }
